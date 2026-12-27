@@ -1,0 +1,122 @@
+name: Build Butter 1.20.1 Resource Pack
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Pillow
+        run: python3 -m pip install --quiet pillow
+
+      - name: Generate Butter Pack and Menu Panorama
+        run: |
+          python3 - <<'EOF'
+          import io, json, os, urllib.request, zipfile
+          from PIL import Image, ImageOps
+
+          OUT = "pack"
+          bg_dir = f"{OUT}/assets/minecraft/textures/gui/title/background"
+          os.makedirs(bg_dir, exist_ok=True)
+          os.makedirs(f"{OUT}/assets/minecraft/lang", exist_ok=True)
+
+          with open(f"{OUT}/pack.mcmeta", "w", encoding="utf-8") as f:
+              json.dump({
+                  "pack": {
+                      "pack_format": 15,
+                      "description": "Butter & Melting Drops Pack 1.20.1"
+                  }
+              }, f, ensure_ascii=False, indent=2)
+
+          # Ищем любую загруженную картинку в корне (включая .webp с любым именем)
+          exts = (".webp", ".png", ".jpg", ".jpeg")
+          root_images = sorted(
+              f for f in os.listdir(".")
+              if os.path.isfile(f) and f.lower().endswith(exts)
+          )
+          preferred = [f for f in root_images if f.lower().startswith("menu.")]
+          chosen = (preferred or root_images or [None])[0]
+
+          if chosen:
+              print(f"Используем фон меню: {chosen}")
+              src = Image.open(chosen).convert("RGB")
+              face = ImageOps.fit(src, (1024, 1024), method=Image.Resampling.LANCZOS)
+          else:
+              print("Картинка не найдена, ставим однотонный масляный фон")
+              face = Image.new("RGB", (1024, 1024), (249, 232, 162))
+
+          for i in range(6):
+              face.save(f"{bg_dir}/panorama_{i}.png")
+          Image.new("RGBA", (16, 16), (0, 0, 0, 0)).save(f"{bg_dir}/panorama_overlay.png")
+          face.resize((128, 128), Image.Resampling.LANCZOS).save(f"{OUT}/pack.png")
+
+          manifest_url = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+          manifest = json.loads(urllib.request.urlopen(manifest_url).read().decode("utf-8"))
+          ver_url = next(v["url"] for v in manifest["versions"] if v["id"] == "1.20.1")
+          ver_meta = json.loads(urllib.request.urlopen(ver_url).read().decode("utf-8"))
+          jar_bytes = urllib.request.urlopen(ver_meta["downloads"]["client"]["url"]).read()
+
+          def butterize(img: Image.Image) -> Image.Image:
+              rgba = img.convert("RGBA")
+              w, h = rgba.size
+              px = rgba.load()
+
+              for y in range(h):
+                  for x in range(w):
+                      r, g, b, a = px[x, y]
+                      if a == 0:
+                          continue
+                      lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+                      nr = int(min(255, 224 + lum * 31))
+                      ng = int(min(255, 190 + lum * 56))
+                      nb = int(min(255, 104 + lum * 82))
+                      px[x, y] = (nr, ng, nb, a)
+
+              overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+              opx = overlay.load()
+              for x in range(w):
+                  drip_len = 2 + ((x * 7 + w * 3) % max(3, min(7, h // 2 + 1)))
+                  for y in range(min(h, drip_len)):
+                      if px[x, y][3] > 20:
+                          if y == drip_len - 1:
+                              opx[x, y] = (255, 250, 210, 235)
+                          else:
+                              opx[x, y] = (255, 226, 112, 210)
+
+                  drop_y = drip_len + 2 + ((x * 5) % max(2, h // 3))
+                  if 0 <= drop_y < h and px[x, drop_y][3] > 20:
+                      opx[x, drop_y] = (255, 238, 145, 220)
+
+              return Image.alpha_composite(rgba, overlay)
+
+          prefixes = (
+              "assets/minecraft/textures/block/",
+              "assets/minecraft/textures/item/",
+          )
+          with zipfile.ZipFile(io.BytesIO(jar_bytes)) as zf:
+              for name in zf.namelist():
+                  if name.startswith(prefixes) and name.endswith(".png"):
+                      target = os.path.join(OUT, name)
+                      os.makedirs(os.path.dirname(target), exist_ok=True)
+                      with zf.open(name) as entry:
+                          im = Image.open(entry)
+                          butterize(im).save(target)
+          EOF
+
+      - name: Zip resource pack
+        run: cd pack && zip -rq ../butter-pack-1.20.1.zip .
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Butter Resource Pack 1.20.1
+          files: butter-pack-1.20.1.zip
